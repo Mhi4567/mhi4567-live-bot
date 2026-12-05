@@ -1,76 +1,55 @@
-
-
 import os
 import json
-import time
 import requests
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
+TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL = "mhi4567"
-STREAM_URL = f"https://www.twitch.tv/{CHANNEL}"
-IMAGE_URL = os.getenv("STREAM_IMAGE_URL", "")
+URL = f"https://www.twitch.tv/{CHANNEL}"
+API = f"https://api.telegram.org/bot{TOKEN}"
+IMAGE = os.getenv("STREAM_IMAGE_URL", "")
 
-API = f"https://api.telegram.org/bot{BOT_TOKEN}"
-
-SUBSCRIBERS_FILE = "subscribers.json"
-STATE_FILE = "state.json"
-
-def load_json(path, default):
+def load(path, default):
     try:
-        with open(path, "r") as f:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         return default
 
-def save_json(path, data):
-    with open(path, "w") as f:
+def save(path, data):
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f)
 
-subscribers = set(load_json(SUBSCRIBERS_FILE, []))
-state = load_json(STATE_FILE, {"live": False})
-offset = 0
+state = load("state.json", {"live": False, "offset": 0})
+subscribers = set(load("subscribers.json", []))
 
-def telegram(method, data=None, timeout=20):
-    response = requests.post(
-        f"{API}/{method}",
-        json=data or {},
-        timeout=timeout
-    )
-    response.raise_for_status()
-    result = response.json()
+def call(method, data=None):
+    r = requests.post(API + "/" + method, json=data or {}, timeout=30)
+    r.raise_for_status()
+    result = r.json()
     if not result.get("ok"):
         raise RuntimeError(result)
     return result["result"]
 
-def send_notification(chat_id, test=False):
-    if test:
-        caption = (
-            "🧪 ТЕСТОВОЕ УВЕДОМЛЕНИЕ\n\n"
-            "Бот Mhi4567 LIVE BOT работает!\n"
-            "Скоро увидимся на стриме 🔥"
-        )
-    else:
-        caption = (
-            "🔴 MHI4567 НАЧАЛ СТРИМ!\n\n"
-            "🔥 Братва, залетайте на трансляцию!\n"
-            "Жду вас на Twitch ❤️"
-        )
-
+def send(chat_id, test=False):
+    caption = (
+        "🧪 ТЕСТ! Mhi4567 LIVE BOT работает!"
+        if test else
+        "🔴 MHI4567 НАЧАЛ СТРИМ!\n\n🔥 Залетай на трансляцию!"
+    )
     keyboard = {
         "inline_keyboard": [[
-            {"text": "▶️ СМОТРЕТЬ СТРИМ", "url": STREAM_URL}
+            {"text": "▶️ СМОТРЕТЬ СТРИМ", "url": URL}
         ]]
     }
-
-    if IMAGE_URL:
-        telegram("sendPhoto", {
+    if IMAGE:
+        call("sendPhoto", {
             "chat_id": chat_id,
-            "photo": IMAGE_URL,
+            "photo": IMAGE,
             "caption": caption,
             "reply_markup": keyboard
         })
     else:
-        telegram("sendMessage", {
+        call("sendMessage", {
             "chat_id": chat_id,
             "text": caption,
             "reply_markup": keyboard
@@ -78,108 +57,69 @@ def send_notification(chat_id, test=False):
 
 def check_twitch():
     try:
-        response = requests.get(
-            STREAM_URL,
+        r = requests.get(
+            URL,
             headers={"User-Agent": "Mozilla/5.0"},
             timeout=20
         )
-        response.raise_for_status()
-        page = response.text
-
+        r.raise_for_status()
+        page = r.text
         if '"isLive":true' in page or '"isLive": true' in page:
             return True
-
         if '"isLive":false' in page or '"isLive": false' in page:
             return False
+    except requests.RequestException as e:
+        print("Twitch check error:", e)
+    return None
 
-        return None
-    except requests.RequestException as error:
-        print("Ошибка проверки Twitch:", error)
-        return None
+# Telegram updates
+call("deleteWebhook", {"drop_pending_updates": False})
+updates = call("getUpdates", {
+    "offset": state["offset"],
+    "timeout": 0,
+    "allowed_updates": ["message"]
+})
 
-def handle_updates():
-    global offset
+for update in updates:
+    state["offset"] = update["update_id"] + 1
+    msg = update.get("message", {})
+    chat_id = msg.get("chat", {}).get("id")
+    command = msg.get("text", "").split()[0] if msg.get("text") else ""
 
-    updates = telegram("getUpdates", {
-        "offset": offset,
-        "timeout": 25,
-        "allowed_updates": ["message"]
-    }, timeout=35)
+    if not chat_id:
+        continue
 
-    for update in updates:
-        offset = update["update_id"] + 1
-        message = update.get("message", {})
-        chat = message.get("chat", {})
-        chat_id = chat.get("id")
-        text = message.get("text", "").strip()
+    if command == "/start":
+        subscribers.add(chat_id)
+        call("sendMessage", {
+            "chat_id": chat_id,
+            "text": "🔥 Ты подписан на уведомления Mhi4567!\n/test — тест\n/stop — отписаться"
+        })
+    elif command == "/stop":
+        subscribers.discard(chat_id)
+        call("sendMessage", {
+            "chat_id": chat_id,
+            "text": "Ты отписался от уведомлений."
+        })
+    elif command == "/test":
+        send(chat_id, test=True)
 
-        if not chat_id:
-            continue
+save("subscribers.json", list(subscribers))
 
-        if text == "/start":
-            subscribers.add(chat_id)
-            save_json(SUBSCRIBERS_FILE, list(subscribers))
-            telegram("sendMessage", {
-                "chat_id": chat_id,
-                "text": (
-                    "🔥 Добро пожаловать в Mhi4567 LIVE BOT!\n\n"
-                    "Теперь ты будешь получать уведомления "
-                    "о начале моих стримов.\n\n"
-                    "/test — проверить уведомление\n"
-                    "/stop — отписаться"
-                )
-            })
+# Check Twitch once per workflow run
+live = check_twitch()
 
-        elif text == "/stop":
-            subscribers.discard(chat_id)
-            save_json(SUBSCRIBERS_FILE, list(subscribers))
-            telegram("sendMessage", {
-                "chat_id": chat_id,
-                "text": "Ты отписался от уведомлений. Чтобы вернуться, напиши /start."
-            })
+if live is True and not state["live"]:
+    print("New stream detected!")
+    for chat_id in list(subscribers):
+        try:
+            send(chat_id)
+        except Exception as e:
+            print("Send error:", chat_id, e)
+    state["live"] = True
 
-        elif text == "/test":
-            send_notification(chat_id, test=True)
+elif live is False:
+    state["live"] = False
 
-def check_stream():
-    live = check_twitch()
-
-    if live is None:
-        return
-
-    was_live = state.get("live", False)
-
-    if live and not was_live:
-        print("Обнаружен новый эфир!")
-        for chat_id in list(subscribers):
-            try:
-                send_notification(chat_id)
-            except Exception as error:
-                print("Ошибка отправки:", chat_id, error)
-
-        state["live"] = True
-        save_json(STATE_FILE, state)
-
-    elif not live and was_live:
-        print("Стрим завершён.")
-        state["live"] = False
-        save_json(STATE_FILE, state)
-
-print("Mhi4567 LIVE BOT запущен!")
-
-# Удаляем старый webhook для работы через polling
-telegram("deleteWebhook", {"drop_pending_updates": False})
-
-last_check = 0
-
-while True:
-    try:
-        handle_updates()
-
-        if time.time() - last_check >= 60:
-            check_stream()
-            last_check = time.time()
-
-    except Exception as error:
-        print("Ошибка:", error)
-        time.sleep(5)
+save("state.json", state)
+print("Mhi4567 check finished.")
